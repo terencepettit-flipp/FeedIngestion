@@ -433,13 +433,7 @@ async function openFile(row) {
       `https://api.github.com/repos/${REPO}/contents/${row.dataset.path}?ref=${REF}`
     );
     const src = atob(data.content.replace(/\n/g, ''));
-    await Promise.all([fetchInventoryEntryMap(), fetchPivotDefaults()]); // ensure both maps are ready
-    const res = analyzeCollector(src);
-
-    res.hasSuperDelegation = res.product?.type === 'super' || res.offer?.type === 'super';
-    if (shouldFetchParent(res)) {
-      res.inherited = await fetchParentAnalysis(res.parentClassFull);
-    }
+    const res = await analyzeFeedScript(src);
 
     main.innerHTML = renderAnalysis(res, row.dataset.name, row.dataset.path);
 
@@ -471,6 +465,55 @@ async function openFile(row) {
     main.innerHTML = `<div class="notice err">Error: ${e.message}</div>`;
     document.querySelector('.dim-toggle').classList.remove('visible');
   }
+}
+
+async function analyzeFeedScript(src) {
+  await Promise.all([fetchInventoryEntryMap(), fetchPivotDefaults()]);
+  const res = analyzeCollector(src, await fetchSharedDeps(src));
+  res.hasSuperDelegation = res.product?.type === 'super' || res.offer?.type === 'super';
+  if (shouldFetchParent(res)) res.inherited = await fetchParentAnalysis(res.parentClassFull);
+  return res;
+}
+
+// ── Shared code: included modules and row-wrapper classes in process_chunks/shared ──
+const _sharedSrcCache = {};
+
+function fetchSharedSource(fullName) {
+  const rel = resolveParentPath(fullName);
+  if (!rel) return Promise.resolve(null);
+  if (!(rel in _sharedSrcCache)) {
+    _sharedSrcCache[rel] = ghGet(`https://api.github.com/repos/${REPO}/contents/${PATH}/${rel}?ref=${REF}`)
+      .then(d => ({ file: rel, src: atob(d.content.replace(/\n/g, '')) }))
+      .catch(() => null);
+  }
+  return _sharedSrcCache[rel];
+}
+
+const qualifyShared = name => name.startsWith('Collectors::') ? name : `Collectors::ProcessChunks::${name}`;
+const INCLUDE_RE = /^\s*include\s+((?:Collectors::ProcessChunks::)?Shared::\w+)/gm;
+
+async function fetchSharedDeps(src) {
+  const modules = [];
+  const seen = new Set();
+  const queue = [...src.matchAll(INCLUDE_RE)].map(m => qualifyShared(m[1]));
+  while (queue.length) {
+    const name = queue.shift();
+    if (seen.has(name)) continue;
+    seen.add(name);
+    const r = await fetchSharedSource(name);
+    if (!r) continue;
+    modules.push({ name: name.split('::').pop(), ...r });
+    for (const m of r.src.matchAll(INCLUDE_RE)) queue.push(qualifyShared(m[1]));
+  }
+
+  // def parsed(row)  Shared::SomeRow.new(row)  end — fields are read through that object
+  let wrapper = null;
+  const wm = src.match(/def (\w+[?!]?)\((\w+)\)\s*\n\s*((?:Collectors::ProcessChunks::)?Shared::\w+)\.new\(\2\)\s*\n\s*end/);
+  if (wm) {
+    const r = await fetchSharedSource(qualifyShared(wm[3]));
+    if (r) wrapper = { method: wm[1], className: wm[3].split('::').pop(), ...r };
+  }
+  return { modules, wrapper };
 }
 
 // Parent mappings only matter when this file doesn't define its own fields, or extends the parent's via super
@@ -551,31 +594,149 @@ function rowRefs(text) {
  */
 function rowRefsDeep(body, methods, _seen = new Set()) {
   const cols = rowRefs(body);
+  const add = c => { if (!cols.includes(c)) cols.push(c); };
   const re = /\b([\w?!]+)\((?:row|raw_item)\b/g;
   let m;
   while ((m = re.exec(body)) !== null) {
     const name = m[1];
     if (methods[name] && !_seen.has(name)) {
       _seen.add(name);
-      rowRefsDeep(methods[name], methods, _seen)
-        .forEach(c => { if (!cols.includes(c)) cols.push(c); });
+      rowRefsDeep(methods[name], methods, _seen).forEach(add);
     }
+  }
+  helperArgCols(body, methods).forEach(add);
+  const W = methods[METHOD_WRAPPER];
+  if (W && body.includes(`${W.method}(`)) {
+    for (const wm of body.matchAll(/\.(\w+[?!]?)/g)) (W.cols[wm[1]] || []).forEach(add);
   }
   return cols;
 }
 
+/** Columns named as string arguments to helpers that index the row with that param, e.g. deal_value(row, 'DAILY_DEAL_RANK'). */
+function helperArgCols(text, methods) {
+  const out = [];
+  const params = methods?.[METHOD_PARAMS] || {};
+  const re = /\b(\w+[?!]?)\(/g;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const name = m[1], ps = params[name];
+    if (!ps?.length || !methods[name]) continue;
+    const idxs = ps.map((p, i) => new RegExp(`\\b(?:row|raw_item)\\[${p}\\]`).test(methods[name]) ? i : -1).filter(i => i >= 0);
+    if (!idxs.length) continue;
+    const block = extractParenBlock(text, m.index + m[0].length - 1);
+    if (!block) continue;
+    const args = splitTopLevelArgs(block.slice(1, -1));
+    idxs.forEach(i => {
+      const a = args[i]?.match(/^['"]([^'"]+)['"]$/);
+      if (a && !out.includes(a[1])) out.push(a[1]);
+    });
+  }
+  return out;
+}
+
+const METHOD_WRAPPER = Symbol('rowWrapper');
+
+/**
+ * Resolve a row-wrapper class (e.g. Shared::WholeFoodsMarketRow) to per-method columns and sub-fields.
+ * Its accessor (cell('X') → @row['X']) is rewritten to row['X'], and methods that call each
+ * other without parens are linked so each method inherits the columns of what it calls.
+ */
+function analyzeRowWrapper(w) {
+  let src = w.src.replace(/@row\[/g, 'row[');
+  const first = extractMethods(src);
+  const accessors = Object.keys(first).filter(n => {
+    const ps = first[METHOD_PARAMS][n] || [];
+    return ps.length === 1 && new RegExp(`\\brow\\[${ps[0]}\\]`).test(first[n]);
+  });
+  for (const a of accessors)
+    src = src.replace(new RegExp(`\\b${a}\\((['"][^'"]+['"])\\)`, 'g'), 'row[$1]');
+
+  const ms = extractMethods(src);
+  const names = Object.keys(ms).filter(n => n !== 'initialize' && !accessors.includes(n));
+  const esc = n => n.replace(/[?!]/g, '\\$&');
+  const stripStrings = s => s.replace(/'[^']*'/g, "''").replace(/"[^"#]*"/g, '""');
+  const cols = {}, refs = {};
+  for (const n of names) {
+    cols[n] = rowRefs(ms[n]);
+    const body = stripStrings(ms[n]);
+    refs[n] = names.filter(o => o !== n && new RegExp(`(^|[^\\w.:@])${esc(o)}(?![\\w:?!])`).test(body));
+  }
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const n of names) for (const o of refs[n]) for (const c of cols[o])
+      if (!cols[n].includes(c)) { cols[n].push(c); changed = true; }
+  }
+
+  const seed = {};
+  names.forEach(n => { if (cols[n].length) seed[n] = cols[n]; });
+  // Params get the columns of every argument passed at call sites, e.g. equal_price(regular_amount || …)
+  const paramSeed = {};
+  for (const caller of names) for (const callee of names) {
+    if (!(ms[METHOD_PARAMS][callee] || []).length) continue;
+    for (const cm of ms[caller].matchAll(new RegExp(`(^|[^\\w.])${esc(callee)}\\(`, 'g'))) {
+      const block = extractParenBlock(ms[caller], cm.index + cm[0].length - 1);
+      if (!block) continue;
+      const s = seedForCall(block, callee, seed, ms);
+      paramSeed[callee] = paramSeed[callee] || {};
+      for (const [p, c] of Object.entries(s))
+        paramSeed[callee][p] = [...new Set([...(paramSeed[callee][p] || []), ...c])];
+    }
+  }
+  const subs = {};
+  const subsFor = (n, seen) => {
+    if (n in subs) return subs[n];
+    seen.add(n);
+    const merged = new Map();
+    (extractSubMaps(ms[n], ms, { ...seed, ...(paramSeed[n] || {}) }) || []).forEach(s => mergeSub(merged, s));
+    // Dispatchers (case … then bogo_pricing) and helper(...).merge(…) take the sub-fields of what they call
+    const dispatch = !merged.size;
+    const mergeCall = ms[n].match(/(\w+[?!]?)\([^)]*\)\.merge\(/);
+    const branchSubs = [];
+    for (const o of refs[n]) {
+      if (seen.has(o) || !(dispatch || mergeCall?.[1] === o)) continue;
+      const os = subsFor(o, seen);
+      if (!os) continue;
+      if (dispatch) branchSubs.push(os);
+      os.forEach(s => mergeSub(merged, s));
+    }
+    // A dispatched key is conditional unless every branch sets it
+    if (dispatch) merged.forEach(s => {
+      s.conditional = s.conditional
+        || !branchSubs.every(b => b.some(x => x.subField === s.subField && !x.conditional));
+    });
+    seen.delete(n);
+    return (subs[n] = merged.size ? [...merged.values()] : null);
+  };
+  names.forEach(n => subsFor(n, new Set()));
+
+  return { method: w.method, className: w.className, file: w.file, cols, subs, methods: ms };
+}
+
+function mergeSub(map, sub) {
+  if (!map.has(sub.subField)) { map.set(sub.subField, { ...sub, cols: [...sub.cols] }); return; }
+  const ex = map.get(sub.subField);
+  sub.cols.forEach(c => { if (!ex.cols.includes(c)) ex.cols.push(c); });
+  if (!sub.conditional) ex.conditional = false;
+  if (ex.constant && sub.constant) {
+    if (!ex.expr.split(' / ').includes(sub.expr)) ex.expr = `${ex.expr} / ${sub.expr}`;
+  } else if (ex.constant !== sub.constant) {
+    ex.constant = false;
+  }
+}
+
 /** Top-level analysis: class metadata + product/offer field maps. */
-function analyzeCollector(src) {
+function analyzeCollector(src, deps = {}) {
+  const modules = deps.modules || [];
   const out = {
     className:        null,
     parentClass:      null,
     merchantIds:      [],
     encodingOverride: null,
-    hasExpandItem:    /def expand_item/.test(src),
     product:          null,  // pattern 1: explicit base_product
     offer:            null,  // pattern 1: explicit base_offer
     mapping:          null,  // pattern 2: declarative base_mapping
     hooks:            null,  // patterns 2 & 3: base_price, base_availability, etc.
+    modules:          modules.map(m => ({ name: m.name, file: m.file })),
   };
 
   const cm = src.match(/class\s+(\w+)\s*<\s*([\w:]+)/);
@@ -585,14 +746,32 @@ function analyzeCollector(src) {
     out.parentClassFull  = cm[2];
   }
 
+  // Included modules contribute methods and constants; the class's own definitions win, as in Ruby
+  const allSrc = [src, ...modules.map(m => m.src)].join('\n');
+
   // merchant_ids may span to the next line: def merchant_ids\n  [208]
-  const mm = src.match(/def merchant_ids\s+\[([^\]]+)\]/);
+  const mm = allSrc.match(/def merchant_ids\s+\[([^\]]+)\]/);
   if (mm) out.merchantIds = mm[1].split(',').map(s => s.trim());
 
-  const em = src.match(/def encoding\s+['"]([^'"]+)['"]/);
+  const em = allSrc.match(/def encoding\s+['"]([^'"]+)['"]/);
   if (em) out.encodingOverride = em[1];
 
-  const methods = extractMethods(src);
+  const methods = { [METHOD_PARAMS]: {} };
+  const origin = {};
+  const supers = {};
+  for (const part of [...modules, { src }]) {
+    const pm = extractMethods(part.src);
+    for (const name of Object.keys(pm)) {
+      if (!part.file && origin[name]) supers[name] = { body: methods[name], file: origin[name] };
+      methods[name] = pm[name];
+      if (part.file) origin[name] = part.file; else delete origin[name];
+    }
+    Object.assign(methods[METHOD_PARAMS], pm[METHOD_PARAMS]);
+  }
+  if (deps.wrapper) {
+    methods[METHOD_WRAPPER] = analyzeRowWrapper(deps.wrapper);
+    out.wrapper = { className: deps.wrapper.className, file: deps.wrapper.file };
+  }
 
   if (methods.expand_item) {
     const eb = methods.expand_item;
@@ -601,10 +780,10 @@ function analyzeCollector(src) {
   }
 
   // DVM tag detection
-  out.dvmTags = detectDvmTags(src, methods);
+  out.dvmTags = detectDvmTags(allSrc, methods);
 
   // Store assignment (Local feeds)
-  out.storeAssignment = detectStoreAssignment(methods, src);
+  out.storeAssignment = detectStoreAssignment(methods, allSrc);
 
   // Detect base_model (Product / Offer / MetaItem etc.)
   if (methods.base_model) {
@@ -628,21 +807,71 @@ function analyzeCollector(src) {
     'base_categories', 'base_content_internal', 'base_pricing',
     'base_offer_details', 'base_product_details',
   ]);
-  // base_dates is only a field row in per-attribute scripts; elsewhere it stays a hook
+  // base_dates is only a field row in per-attribute scripts; elsewhere it stays a hook.
+  // V1 scripts (base_product / base_offer / base_mapping) don't use a module's base_* as their own fields.
+  const isV1 = !!(methods.base_product || methods.base_offer || methods.base_mapping);
   const productMethodEntries = Object.entries(methods)
+    .filter(([name]) => !(isV1 && origin[name]))
     .filter(([name]) => PRIMARY_PRODUCT_METHODS.has(name)
-      || (name === 'base_dates' && Object.keys(methods).some(n => PRIMARY_PRODUCT_METHODS.has(n))));
+      || (name === 'base_dates' && Object.keys(methods).some(n => PRIMARY_PRODUCT_METHODS.has(n) && !(isV1 && origin[n]))));
+  const W = methods[METHOD_WRAPPER];
+  const delegateTargets = new Set();
   if (productMethodEntries.length) {
-    out.productMethods = productMethodEntries.map(([name, body]) => ({
-      field:        name.replace(/^base_/, ''), // strip prefix for display
-      methodName:   name,
-      feedCols:     rowRefsDeep(body, methods),
-      builderMethod: name,
-      builderBody:  body,
-      subMaps:      extractSubMapsDeduped(body, methods),
-      sourceNote:   nonFeedSource(body),
-      type:         'builder',
-    }));
+    out.productMethods = productMethodEntries.map(([name, body]) => {
+      const entry = {
+        field:        name.replace(/^base_/, ''), // strip prefix for display
+        methodName:   name,
+        feedCols:     rowRefsDeep(body, methods),
+        builderMethod: name,
+        builderBody:  body,
+        fromFile:     origin[name] || null,
+        type:         'builder',
+      };
+      const call = body.trim();
+      // base_pricing(row) → build_offer_pricing(row): map the helper instead of the one-line hand-off
+      const dm = !call.includes('\n') && call.match(/^(\w+[?!]?)(\(.*\))?$/);
+      // base_pricing(row) → parsed(row).pricing: map the row-wrapper method
+      const wm = W && call.match(new RegExp(`^${W.method}\\(\\w+\\)\\.(\\w+[?!]?)$`));
+      if (dm && methods[dm[1]] && dm[1] !== name) {
+        const target = dm[1];
+        delegateTargets.add(target);
+        const seed = dm[2] ? seedForCall(dm[2], target, {}, methods) : {};
+        Object.assign(entry, {
+          label: `${name} → ${target}`,
+          builderBody: methods[target],
+          fromFile: origin[target] || null,
+          subMaps: extractSubMapsDeduped(methods[target], methods, seed),
+          sourceNote: nonFeedSource(methods[target]),
+        });
+      } else if (wm && W.methods[wm[1]]) {
+        Object.assign(entry, {
+          label: `${name} → ${W.className}#${wm[1]}`,
+          builderBody: W.methods[wm[1]],
+          fromFile: W.file,
+          feedCols: W.cols[wm[1]] || [],
+          subMaps: W.subs[wm[1]],
+          sourceNote: nonFeedSource(W.methods[wm[1]]),
+        });
+      } else if (/\bsuper\b/.test(body) && supers[name]) {
+        const sup = supers[name];
+        const merged = new Map();
+        [...(extractSubMapsDeduped(sup.body, methods) || []), ...(extractSubMapsDeduped(body, methods) || [])]
+          .forEach(s => mergeSub(merged, s));
+        Object.assign(entry, {
+          label: `${name} → super + additions`,
+          builderBody: `# super — ${sup.file}\n${sup.body}\n\n# additions — this file\n${body}`,
+          fromFile: `${sup.file} + this file`,
+          feedCols: [...new Set([...rowRefsDeep(sup.body, methods), ...entry.feedCols])],
+          subMaps: merged.size ? [...merged.values()] : null,
+          sourceNote: nonFeedSource(sup.body),
+        });
+      } else {
+        entry.subMaps = extractSubMapsDeduped(body, methods);
+        entry.sourceNote = nonFeedSource(body);
+      }
+      if (entry.feedCols.length) entry.sourceNote = null;
+      return entry;
+    });
   }
 
   // Collect all builder method names already surfaced in the mapping sections
@@ -664,12 +893,13 @@ function analyzeCollector(src) {
   ]);
   const hooks = Object.entries(methods)
     .filter(([name, body]) => {
-      if (SKIP_METHODS.has(name) || usedBuilders.has(name)) return false;
-      return /^base_/.test(name) || /^before_/.test(name) || /^after_/.test(name)
-          || ['skip', 'quote_char', 'delimiter'].includes(name)
-          || rowRefs(body).length > 0;
+      if (SKIP_METHODS.has(name) || usedBuilders.has(name) || delegateTargets.has(name)) return false;
+      const isHook = /^base_/.test(name) || /^before_/.test(name) || /^after_/.test(name)
+          || ['skip', 'quote_char', 'delimiter'].includes(name);
+      // Module-only helpers are surfaced through the fields that call them
+      return isHook || (!origin[name] && rowRefs(body).length > 0);
     })
-    .map(([name, body]) => ({ name, feedCols: rowRefsDeep(body, methods), body }));
+    .map(([name, body]) => ({ name, feedCols: rowRefsDeep(body, methods), body, fromFile: origin[name] || null }));
   if (hooks.length) out.hooks = hooks;
 
   // API enrichment fields (enrich_offer / enrich_product)
@@ -746,13 +976,15 @@ function classifyEntry(field, expr, methods) {
   const mName    = callM ? callM[1] : (methods[expr] ? expr : null);
   if (mName && methods[mName]) {
     const mbody = methods[mName];
+    const callArgs = callM ? extractParenBlock(expr, callM[0].length - 1) : null;
+    const seed = callArgs ? seedForCall(callArgs, mName, {}, methods) : {};
     return {
       ...base,
       type:          'builder',
-      feedCols:      rowRefs(mbody),
+      feedCols:      rowRefsDeep(expr, methods),
       builderMethod: mName,
       builderBody:   mbody,
-      subMaps:       extractSubMaps(mbody, methods),
+      subMaps:       extractSubMaps(mbody, methods, seed),
     };
   }
 
@@ -877,18 +1109,112 @@ function nonFeedSource(body) {
 
 const LITERAL_RE = /^(true|false|'[^']*'|"[^"#]*"|-?\d[\d_.]*|:[a-z_]\w*|[A-Z][A-Z0-9_]+)$/;
 
-function extractSubMaps(body, methods, seedVars = {}) {
-  const lines = body.split('\n');
+/** Map a call's arguments onto the callee's params, e.g. locale_details(row, row['Name EN']) → { name: ['Name EN'] }. */
+const CONST_ARGS = Symbol('constArgs');
+const VAR_FALLBACK = Symbol('varFallback');
+const ARG_LITERAL = String.raw`(:\w+|'[^']*'|"[^"]*"|true|false|nil|-?\d+)`;
+
+function seedForCall(parenArgs, name, varCols, methods) {
+  const args = splitTopLevelArgs(parenArgs.trim().replace(/^\(/, '').replace(/\)$/, ''));
+  const params = methods[METHOD_PARAMS]?.[name] || [];
+  const seed = { [CONST_ARGS]: {} };
+  params.forEach((p, i) => {
+    if (args[i] === undefined) return;
+    const cols = exprCols(args[i], varCols, methods);
+    if (cols.length) seed[p] = cols;
+    if (new RegExp(`^${ARG_LITERAL}$`).test(args[i])) seed[CONST_ARGS][p] = args[i];
+  });
+  // keyword args: build_details(row, type: :offer)
+  for (const a of args) {
+    const km = a.match(new RegExp(`^(\\w+):\\s*${ARG_LITERAL}$`));
+    if (km) seed[CONST_ARGS][km[1]] = km[2];
+  }
+  return seed;
+}
+
+/** true / false when a condition is decided by literal args passed in (type == :product), else undefined. */
+function evalCond(cond, consts) {
+  if (!consts || !Object.keys(consts).length || /\|\|/.test(cond)) return undefined;
+  let decided = true;
+  for (const part of cond.split('&&').map(x => x.trim().replace(/^\((.*)\)$/, '$1').trim())) {
+    const m = part.match(new RegExp(`^(\\w+)\\s*(==|!=)\\s*${ARG_LITERAL}$`));
+    if (!m || !(m[1] in consts)) { decided = false; continue; }
+    if ((m[2] === '==') !== (consts[m[1]] === m[3])) return false;
+  }
+  return decided ? true : undefined;
+}
+
+/** Drop `(x if type == :product)` parts and trailing `… if cond` modifiers that literal args decide. */
+function simplifyExpr(expr, consts) {
+  if (!consts || !Object.keys(consts).length) return expr;
+  let out = expr.replace(/\(((?:[^()]|\([^()]*\))*?)\s+(if|unless)\s+([^()]+)\)/g, (all, x, kw, c) => {
+    let v = evalCond(c, consts);
+    if (v !== undefined && kw === 'unless') v = !v;
+    return v === false ? 'nil' : v === true ? `(${x})` : all;
+  });
+  const tm = out.match(/^(.*\S)\s+(if|unless)\s+([^'"]+)$/);
+  if (tm) {
+    let v = evalCond(tm[3], consts);
+    if (v !== undefined && tm[2] === 'unless') v = !v;
+    if (v === false) return null;
+    if (v === true) out = tm[1];
+  }
+  return out;
+}
+
+/** Join expressions Ruby continues onto the next line (`a ||` / `b.` / `.map`). */
+function joinContinuations(lines) {
+  const out = [];
+  for (const line of lines) {
+    const prev = out.length ? out[out.length - 1] : null;
+    if (prev !== null && prev.trim() && !/^\s*#/.test(prev)
+        && (/(\|\||&&|\s[-+*\/?=]|[^.]\.)\s*$/.test(prev) || /^\s*&?\.\w/.test(line)))
+      out[out.length - 1] = prev.replace(/\s+$/, '')
+        + (/\.\s*$/.test(prev) || /^\s*&?\./.test(line) ? '' : ' ') + line.trim();
+    else out.push(line);
+  }
+  return out;
+}
+
+/** `{ a: x, b: y }` on one line (optionally after 'en' => or before .compact) → one key per line. */
+function expandInlineHashes(lines) {
+  const out = [];
+  for (const line of lines) {
+    const m = line.match(/^(\s*)((?:['"][\w-]+['"]\s*=>\s*)?)\{\s*(\w+:\s.*?)\s*\}((?:\.\w+[?!]?)*)\s*,?\s*$/);
+    if (!m) { out.push(line); continue; }
+    splitTopLevelArgs(m[3]).forEach(pair => out.push(`${m[1]}  ${pair}`));
+  }
+  return out;
+}
+
+const BLOCK_OPEN_RE = /^(if|unless|case|while|until|begin)\b|^\w+\s*=\s*(if|unless|case)\b|\bdo\s*(\|[^|]*\|)?\s*$/;
+
+function extractSubMaps(body, methods, seedVars = {}, seedVarSubs = {}) {
+  const lines = expandInlineHashes(joinContinuations(body.split('\n')));
+  const W = methods[METHOD_WRAPPER];
+  const consts = seedVars[CONST_ARGS] || {};
 
   // Pre-pass: variable → feed columns. Reassignments merge, so `sale = price if …`
   // records that sale can fall back to price's column.
   const varCols = {};
-  const varFallback = {};
+  const varFallback = { ...(seedVars[VAR_FALLBACK] || {}) };
+  const wrapperVars = new Set();
   Object.entries(seedVars).forEach(([k, v]) => { varCols[k] = [...v]; });
+  varCols[CONST_ARGS] = consts;
+  varCols[VAR_FALLBACK] = varFallback;
   for (const line of lines) {
+    const ma = line.match(/^\s+(\w+(?:\s*,\s*\w+)+)\s*=\s+(.+)/);
+    if (ma) {
+      const cols = exprCols(ma[2], varCols, methods);
+      if (cols.length) ma[1].split(',').map(v => v.trim()).forEach(v => { varCols[v] = [...cols]; });
+      continue;
+    }
     const am = line.match(/^\s+(\w+)\s*(?:\|\|)?=\s+(.+)/);
-    if (!am) continue;
-    const cols = exprCols(am[2], varCols, methods);
+    if (!am || am[1] === 'row' || am[1] === 'raw_item') continue;
+    if (W && new RegExp(`^${W.method}\\(\\w+\\)$`).test(am[2].trim())) { wrapperVars.add(am[1]); continue; }
+    const rhs = simplifyExpr(am[2], consts);
+    if (rhs === null) continue;
+    const cols = exprCols(rhs, varCols, methods);
     if (!cols.length) continue;
     if (varCols[am[1]]) {
       const added = cols.filter(c => !varCols[am[1]].includes(c));
@@ -901,27 +1227,140 @@ function extractSubMaps(body, methods, seedVars = {}) {
     }
   }
 
+  // Pre-pass: locals that hold a hash — `x = { … }` or `x = if … { … } else { … } end`.
+  // Their keys become sub-fields of whatever field the local is assigned to (or of the
+  // result, if the method returns the local).
+  const varSubs = Object.fromEntries(Object.entries(seedVarSubs).map(([k, v]) => [k, [...v]]));
+  const ownVarSubs = new Set();
+  const consumed = new Set();
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(/^\s*(\w+)\s*=\s*(if|unless|case|\{)(.*)$/);
+    if (!m || m[1] === 'row') continue;
+    const kind = m[2];
+    let j = i;
+    if (kind === '{') {
+      let depth = 0;
+      for (j = i; j < lines.length; j++) {
+        const seg = (j === i ? lines[j].slice(lines[j].indexOf('{')) : lines[j]).replace(/'[^']*'|"[^"]*"/g, '');
+        for (const c of seg) { if (c === '{') depth++; else if (c === '}') depth--; }
+        if (depth <= 0) break;
+      }
+      if (j >= lines.length) continue;
+    } else {
+      let depth = 1;
+      for (j = i + 1; j < lines.length; j++) {
+        const t = lines[j].trim();
+        if (BLOCK_OPEN_RE.test(t)) depth++;
+        else if (/^end\b/.test(t) && --depth === 0) break;
+      }
+      if (j >= lines.length) continue;
+    }
+
+    let s;
+    if (kind === '{') {
+      const inner = j === i
+        ? splitTopLevelArgs(lines[i].slice(lines[i].indexOf('{') + 1, lines[i].lastIndexOf('}'))).map(a => `  ${a}`).join('\n')
+        : lines.slice(i + 1, j).join('\n');
+      s = extractSubMaps(inner, methods, varCols, varSubs) || [];
+    } else {
+      // A key set in every branch of an if/else is unconditional; anything else is conditional
+      const branches = [[]];
+      let depth = 0;
+      for (const l of lines.slice(i + 1, j)) {
+        const t = l.trim();
+        if (depth === 0 && /^(else|elsif\b|when\b)/.test(t)) { branches.push([]); continue; }
+        if (BLOCK_OPEN_RE.test(t)) depth++;
+        else if (/^end\b/.test(t)) depth--;
+        branches[branches.length - 1].push(l);
+      }
+      let hasElse = lines.slice(i + 1, j).some(l => /^\s*else\b/.test(l));
+      let decided = (kind === 'if' || kind === 'unless') ? evalCond(m[3].trim(), consts) : undefined;
+      if (decided !== undefined && kind === 'unless') decided = !decided;
+      let picked = branches;
+      if (decided !== undefined && (branches.length <= 2)) {
+        picked = decided ? [branches[0]] : (branches.length === 2 ? [branches[1]] : []);
+        hasElse = true;
+      }
+      const per = picked.filter(b => b.some(l => l.trim()))
+        .map(b => extractSubMaps(b.join('\n'), methods, varCols, varSubs) || []);
+      const merged = new Map();
+      per.flat().forEach(x => mergeSub(merged, x));
+      s = [...merged.values()].map(x => ({
+        ...x,
+        conditional: x.conditional || !(hasElse && per.every(p => p.some(y => y.subField === x.subField))),
+      }));
+    }
+    varSubs[m[1]] = s;
+    ownVarSubs.add(m[1]);
+    for (let k = i; k <= j; k++) consumed.add(k);
+    i = j;
+  }
+
   const subs = [];
+  const usedAsPrefix = new Set();
   const blocks = [];
-  for (const line of lines) {
-    const t  = line.trimStart();
-    if (/^(if|unless|case)\b/.test(t) || /^\w+\s*=\s*(if|unless|case)\b/.test(t)) { blocks.push('cond'); continue; }
+  const mergePrefix = [];
+  let parenDepth = 0;
+  for (let li = 0; li < lines.length; li++) {
+    if (consumed.has(li)) continue;
+    const t  = lines[li].trimStart();
+    const bare = t.replace(/'[^']*'|"[^"]*"/g, '');
+    parenDepth += (bare.match(/\(/g) || []).length - (bare.match(/\)/g) || []).length;
+    while (mergePrefix.length && parenDepth < mergePrefix[mergePrefix.length - 1].depth) mergePrefix.pop();
+    const mp = bare.match(/(?:^|[\s(,])(\w+):\s*\S*\.merge\(\s*$/);
+    if (mp) { mergePrefix.push({ key: mp[1], depth: parenDepth }); continue; }
+    const ifm = t.match(/^(if|unless)\s+(.+)$/);
+    if (ifm) {
+      let v = evalCond(ifm[2], consts);
+      if (v !== undefined && ifm[1] === 'unless') v = !v;
+      blocks.push(v === false ? 'skip' : v === true ? 'taken' : 'cond');
+      continue;
+    }
+    if (/^case\b/.test(t) || /^\w+\s*=\s*(if|unless|case)\b/.test(t)) { blocks.push('cond'); continue; }
     if (/^(while|until|begin)\b/.test(t) || /\bdo\s*(\|[^|]*\|)?\s*$/.test(t)) { blocks.push('block'); continue; }
     if (/^end\b/.test(t)) { blocks.pop(); continue; }
+    if (/^(else|elsif)\b/.test(t)) {
+      const top = blocks[blocks.length - 1];
+      if (top === 'skip') blocks[blocks.length - 1] = /^elsif/.test(t) ? 'cond' : 'taken';
+      else if (top === 'taken') blocks[blocks.length - 1] = 'skip';
+      continue;
+    }
+    if (blocks.includes('skip')) continue;
     // Primary pattern:   key: value   (symbol key in hash literal)
     const kv = t.match(/^(\w+):\s+(.+?)(?:,\s*)?$/);
     // Secondary pattern: hash[:key] = value   (bracket-style hash mutation)
-    const bv = !kv ? t.match(/^\w+\[\s*:(\w+)\s*\]\s*=\s+(.+)/) : null;
+    const bv = !kv ? t.match(/^(\w+)\[\s*:(\w+)\s*\]\s*=\s+(.+)/) : null;
     if (!kv && !bv) continue;
-    const subField = kv ? kv[1] : bv[1];
-    const subExpr  = (kv ? kv[2] : bv[2]).trim().replace(/,\s*$/, '');
+    const subField = mergePrefix.map(p => `${p.key}.`).join('') + (kv ? kv[1] : bv[2]);
+    const subExpr  = simplifyExpr((kv ? kv[2] : bv[3]).trim().replace(/,\s*$/, ''), consts);
+    if (subExpr === null) continue;
+    const target   = bv && varSubs[bv[1]] ? varSubs[bv[1]] : subs;
     const conditional = blocks.includes('cond')
       || /\s(if|unless)\s/.test(subExpr.replace(/'[^']*'|"[^"]*"/g, ''));
+    const pushNested = list => list.forEach(n =>
+      target.push({ ...n, subField: `${subField}.${n.subField}`, conditional: n.conditional || conditional }));
     let   cols     = rowRefs(subExpr);
 
     if (LITERAL_RE.test(subExpr)) {
-      subs.push({ subField, cols: [], expr: subExpr, entryMethod: null, constant: true, conditional });
+      target.push({ subField, cols: [], expr: subExpr, entryMethod: null, constant: true, conditional });
       continue;
+    }
+
+    // additional_info: additional_info — a hash-valued local defined above
+    const hv = subExpr.match(/^(\w+)(?:\.(?:compact|presence))?$/);
+    if (hv && varSubs[hv[1]]?.length) {
+      usedAsPrefix.add(hv[1]);
+      pushNested(varSubs[hv[1]]);
+      continue;
+    }
+
+    // item.store_code / parsed(row).pricing — a method on the row-wrapper object
+    if (W && !cols.length) {
+      const wm = subExpr.match(new RegExp(`^(?:(\\w+)|${W.method}\\(\\w+\\))&?\\.(\\w+[?!]?)$`));
+      if (wm && (wm[1] === undefined || wrapperVars.has(wm[1])) && W.methods[wm[2]]) {
+        if (W.subs[wm[2]]) { pushNested(W.subs[wm[2]]); continue; }
+        cols = [...(W.cols[wm[2]] || [])];
+      }
     }
 
     // Follow a known method call — if that method has its own sub-fields, expand them
@@ -930,11 +1369,10 @@ function extractSubMaps(body, methods, seedVars = {}) {
       const nm = subExpr.match(/^([\w?!]+)\(/)
               || subExpr.match(/self\.(?:class\.)?([\w?!]+)\(/);
       if (nm && methods[nm[1]]) {
-        const nestedSubs = extractSubMaps(methods[nm[1]], methods);
-        if (nestedSubs && nestedSubs.length) {
-          nestedSubs.forEach(n => subs.push({ ...n, subField: `${subField}.${n.subField}` }));
-          continue;
-        }
+        const callArgs = extractParenBlock(subExpr, subExpr.indexOf('(', nm.index));
+        const seed = callArgs ? seedForCall(callArgs, nm[1], varCols, methods) : {};
+        const nestedSubs = extractSubMaps(methods[nm[1]], methods, seed);
+        if (nestedSubs && nestedSubs.length) { pushNested(nestedSubs); continue; }
         cols = rowRefs(methods[nm[1]]);
       }
     }
@@ -961,8 +1399,17 @@ function extractSubMaps(body, methods, seedVars = {}) {
 
     const derived = viaVars && !entryMethod && !/^\w+(&?\.\w+[?!]?)*$/.test(subExpr);
     if (cols.length || subExpr === 'nil')
-      subs.push({ subField, cols, expr: subExpr, entryMethod, derived, fallback, conditional });
+      target.push({ subField, cols, expr: subExpr, entryMethod, derived, fallback, conditional });
   }
+
+  // A hash-valued local the method returns (`pricing` / `{ 'en' => details }`) supplies top-level sub-fields
+  const lastLine = [...lines].reverse().find(l => l.trim())?.trim() || '';
+  const returned = lastLine.match(/^(?:return\s+)?(\w+)(?:&?\.\w+[?!]?)*$/)?.[1];
+  const arrowRefs = new Set([...body.matchAll(/=>\s*(\w+)\b(?!\s*[(.[])/g)].map(m => m[1]));
+  const returnedSubs = [...ownVarSubs]
+    .filter(v => !usedAsPrefix.has(v) && (v === returned || arrowRefs.has(v)))
+    .flatMap(v => varSubs[v]);
+  subs.unshift(...returnedSubs);
 
   // Pass 2: imperative hash['string'] = helper_method(args) style
   // Activates when the main pass found nothing but string-key helper calls exist.
@@ -971,15 +1418,7 @@ function extractSubMaps(body, methods, seedVars = {}) {
     for (const line of lines) {
       const m = line.match(/\w+\[['"][^'"]*['"]\]\s*=\s*([\w!?]+)\s*\(/);
       if (!m || !methods[m[1]]) continue;
-      const subList = _followHelperMethod(methods[m[1]], methods);
-      for (const sub of subList) {
-        if (!helperMerge.has(sub.subField)) {
-          helperMerge.set(sub.subField, { ...sub, cols: [...sub.cols] });
-        } else {
-          const ex = helperMerge.get(sub.subField);
-          sub.cols.forEach(c => { if (!ex.cols.includes(c)) ex.cols.push(c); });
-        }
-      }
+      _followHelperMethod(methods[m[1]], methods).forEach(sub => mergeSub(helperMerge, sub));
     }
     subs.push(...helperMerge.values());
   }
@@ -995,21 +1434,8 @@ function extractSubMaps(body, methods, seedVars = {}) {
       if (!methods[name]) continue;
       const block = extractParenBlock(body, m.index + m[0].length - 1);
       if (!block) continue;
-      const args   = splitTopLevelArgs(block.slice(1, -1));
-      const params = methods[METHOD_PARAMS]?.[name] || [];
-      const seed = {};
-      params.forEach((p, i) => {
-        if (args[i] === undefined) return;
-        const cols = exprCols(args[i], varCols, methods);
-        if (cols.length) seed[p] = cols;
-      });
-      for (const n of extractSubMaps(methods[name], methods, seed) || []) {
-        if (!merged.has(n.subField)) merged.set(n.subField, { ...n, cols: [...n.cols] });
-        else {
-          const ex = merged.get(n.subField);
-          n.cols.forEach(c => { if (!ex.cols.includes(c)) ex.cols.push(c); });
-        }
-      }
+      const seed = seedForCall(block, name, varCols, methods);
+      (extractSubMaps(methods[name], methods, seed) || []).forEach(n => mergeSub(merged, n));
     }
     subs.push(...merged.values());
   }
@@ -1022,18 +1448,11 @@ function extractSubMaps(body, methods, seedVars = {}) {
  * e.g. base_details returns both 'en' and 'fr' keys that both define `name:` —
  * this merges them into one row: name ← [title_EN, title_FR]
  */
-function extractSubMapsDeduped(body, methods) {
-  const raw = extractSubMaps(body, methods);
+function extractSubMapsDeduped(body, methods, seedVars = {}) {
+  const raw = extractSubMaps(body, methods, seedVars);
   if (!raw) return null;
   const map = new Map();
-  for (const sub of raw) {
-    if (!map.has(sub.subField)) {
-      map.set(sub.subField, { ...sub, cols: [...sub.cols] });
-    } else {
-      const existing = map.get(sub.subField);
-      sub.cols.forEach(c => { if (!existing.cols.includes(c)) existing.cols.push(c); });
-    }
-  }
+  raw.forEach(sub => mergeSub(map, sub));
   return map.size ? [...map.values()] : null;
 }
 
@@ -1180,8 +1599,9 @@ async function fetchParentAnalysis(fullParentClass) {
       `https://api.github.com/repos/${REPO}/contents/${PATH}/${relPath}?ref=${REF}`
     );
     const src = atob(data.content.replace(/\n/g, ''));
-    const res = analyzeCollector(src);
+    const res = analyzeCollector(src, await fetchSharedDeps(src));
     return {
+      modules: res.modules,
       className: res.className,
       parentClass: res.parentClass,
       mapping:  res.mapping,
@@ -1320,6 +1740,10 @@ function renderAnalysis(res, filename, filepath) {
   if (res.merchantIds.length)  html += `<span class="badge b-merchant">🏪 Merchant #${res.merchantIds.join(', ')}</span>`;
   if (res.parentClass)         html += `<span class="badge b-parent">extends ${H(res.parentClass)}</span>`;
   if (res.encodingOverride)    html += `<span class="badge b-encoding">encoding: ${H(res.encodingOverride)}</span>`;
+  const sharedLink = (file, text, title) =>
+    `<a class="badge b-parent" style="text-decoration:none" href="https://github.com/${REPO}/blob/${REF}/${PATH}/${H(file)}" target="_blank" rel="noopener" title="${H(title)}">${H(text)}</a>`;
+  (res.modules || []).forEach(m => { html += sharedLink(m.file, `🧩 includes ${m.name}`, `Methods mixed in from ${m.file}`); });
+  if (res.wrapper) html += sharedLink(res.wrapper.file, `🧩 reads rows via ${res.wrapper.className}`, `Columns are read through ${res.wrapper.file}`);
   if (res.expandsViaApi)       html += `<span class="badge b-api" title="expand_item calls enrich_* to pull data from an API">⚡ API enrichment</span>`;
   if (res.expandsPerStore)     html += `<span class="badge b-parent" title="expand_item copies each offer once per store">🏬 Store fan-out</span>`;
   html += isV2
@@ -1458,7 +1882,7 @@ function renderHooksSection(hooks) {
       <tbody>`;
   hooks.forEach(h => {
     html += `<tr>
-      <td><span class="fname-code">${H(h.name)}</span></td>
+      <td><span class="fname-code">${H(h.name)}</span>${h.fromFile ? `<div class="xnote">from ${H(h.fromFile)}</div>` : ''}</td>
       <td>${renderCols(h.feedCols)}</td>
       <td><div class="xform">
         <span class="view-code-inline">[<button class="snip-btn">▼ view code</button>]</span>
@@ -1587,7 +2011,8 @@ function renderXform(entry) {
       break;
 
     case 'builder':
-      html += `<div class="builder-header"><span class="xbadge x-builder">${H(entry.builderMethod)}</span>`;
+      html += `<div class="builder-header"><span class="xbadge x-builder">${H(entry.label || entry.builderMethod)}</span>`;
+      if (entry.fromFile) html += `<span class="xnote">from ${H(entry.fromFile)}</span>`;
       if (entry.builderBody)
         html += `<span class="view-code-inline">[<button class="snip-btn">▼ view code</button>]</span></div><pre class="code-block"><code class="language-ruby">${H(entry.builderBody)}</code></pre>`;
       else
