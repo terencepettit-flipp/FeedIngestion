@@ -229,6 +229,11 @@
     /* Pure-CSS tree connectors */
     .sub-field-cell { padding-left: 41px !important; position: relative; }
     .sub-fname      { font-family: ui-monospace, monospace; font-size: 11px; font-weight: 600; color: #5a7ea0; }
+    .src-tags       { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 3px; }
+    .src-tag        { font-size: 10px; line-height: 1.4; padding: 0 6px; border-radius: 9px; white-space: nowrap;
+                      background: #fff8c5; border: 1px solid #e3c15f; color: #7d4e00; text-decoration: none; }
+    a.src-tag:hover { background: #fbefa1; }
+    .src-tag.local  { background: #f6f8fa; border-color: #d0d7de; color: #57606a; }
 
     tr.sub-row .sub-field-cell::before {
       content: ''; position: absolute;
@@ -635,6 +640,13 @@ function helperArgCols(text, methods) {
 }
 
 const METHOD_WRAPPER = Symbol('rowWrapper');
+const METHOD_ORIGIN  = Symbol('methodOrigin');   // method name → shared file it was defined in
+const DEFAULT_FILE   = Symbol('defaultFile');    // file every method in this map comes from
+
+/** File a method is defined in, or null for the script the page is about. */
+function fileOf(methods, name) {
+  return methods[METHOD_ORIGIN]?.[name] ?? methods[DEFAULT_FILE] ?? null;
+}
 
 /**
  * Resolve a row-wrapper class (e.g. Shared::WholeFoodsMarketRow) to per-method columns and sub-fields.
@@ -652,6 +664,7 @@ function analyzeRowWrapper(w) {
     src = src.replace(new RegExp(`\\b${a}\\((['"][^'"]+['"])\\)`, 'g'), 'row[$1]');
 
   const ms = extractMethods(src);
+  ms[DEFAULT_FILE] = w.file;
   const names = Object.keys(ms).filter(n => n !== 'initialize' && !accessors.includes(n));
   const esc = n => n.replace(/[?!]/g, '\\$&');
   const stripStrings = s => s.replace(/'[^']*'/g, "''").replace(/"[^"#]*"/g, '""');
@@ -687,7 +700,7 @@ function analyzeRowWrapper(w) {
     if (n in subs) return subs[n];
     seen.add(n);
     const merged = new Map();
-    (extractSubMaps(ms[n], ms, { ...seed, ...(paramSeed[n] || {}) }) || []).forEach(s => mergeSub(merged, s));
+    (extractSubMaps(ms[n], ms, { ...seed, ...(paramSeed[n] || {}) }, {}, w.file) || []).forEach(s => mergeSub(merged, s));
     // Dispatchers (case … then bogo_pricing) and helper(...).merge(…) take the sub-fields of what they call
     const dispatch = !merged.size;
     const mergeCall = ms[n].match(/(\w+[?!]?)\([^)]*\)\.merge\(/);
@@ -712,11 +725,14 @@ function analyzeRowWrapper(w) {
   return { method: w.method, className: w.className, file: w.file, cols, subs, methods: ms };
 }
 
+const subFiles = s => s.files ?? [s.fromFile ?? null];
+
 function mergeSub(map, sub) {
   if (!map.has(sub.subField)) { map.set(sub.subField, { ...sub, cols: [...sub.cols] }); return; }
   const ex = map.get(sub.subField);
   sub.cols.forEach(c => { if (!ex.cols.includes(c)) ex.cols.push(c); });
   if (!sub.conditional) ex.conditional = false;
+  ex.files = [...new Set([...subFiles(ex), ...subFiles(sub)])];
   if (ex.constant && sub.constant) {
     if (!ex.expr.split(' / ').includes(sub.expr)) ex.expr = `${ex.expr} / ${sub.expr}`;
   } else if (ex.constant !== sub.constant) {
@@ -768,6 +784,7 @@ function analyzeCollector(src, deps = {}) {
     }
     Object.assign(methods[METHOD_PARAMS], pm[METHOD_PARAMS]);
   }
+  methods[METHOD_ORIGIN] = origin;
   if (deps.wrapper) {
     methods[METHOD_WRAPPER] = analyzeRowWrapper(deps.wrapper);
     out.wrapper = { className: deps.wrapper.className, file: deps.wrapper.file };
@@ -840,7 +857,7 @@ function analyzeCollector(src, deps = {}) {
           label: `${name} → ${target}`,
           builderBody: methods[target],
           fromFile: origin[target] || null,
-          subMaps: extractSubMapsDeduped(methods[target], methods, seed),
+          subMaps: extractSubMapsDeduped(methods[target], methods, seed, origin[target] || null),
           sourceNote: nonFeedSource(methods[target]),
         });
       } else if (wm && W.methods[wm[1]]) {
@@ -855,7 +872,7 @@ function analyzeCollector(src, deps = {}) {
       } else if (/\bsuper\b/.test(body) && supers[name]) {
         const sup = supers[name];
         const merged = new Map();
-        [...(extractSubMapsDeduped(sup.body, methods) || []), ...(extractSubMapsDeduped(body, methods) || [])]
+        [...(extractSubMapsDeduped(sup.body, methods, {}, sup.file) || []), ...(extractSubMapsDeduped(body, methods) || [])]
           .forEach(s => mergeSub(merged, s));
         Object.assign(entry, {
           label: `${name} → super + additions`,
@@ -866,7 +883,7 @@ function analyzeCollector(src, deps = {}) {
           sourceNote: nonFeedSource(sup.body),
         });
       } else {
-        entry.subMaps = extractSubMapsDeduped(body, methods);
+        entry.subMaps = extractSubMapsDeduped(body, methods, {}, origin[name] || null);
         entry.sourceNote = nonFeedSource(body);
       }
       if (entry.feedCols.length) entry.sourceNote = null;
@@ -984,7 +1001,7 @@ function classifyEntry(field, expr, methods) {
       feedCols:      rowRefsDeep(expr, methods),
       builderMethod: mName,
       builderBody:   mbody,
-      subMaps:       extractSubMaps(mbody, methods, seed),
+      subMaps:       extractSubMaps(mbody, methods, seed, {}, fileOf(methods, mName)),
     };
   }
 
@@ -1189,7 +1206,7 @@ function expandInlineHashes(lines) {
 
 const BLOCK_OPEN_RE = /^(if|unless|case|while|until|begin)\b|^\w+\s*=\s*(if|unless|case)\b|\bdo\s*(\|[^|]*\|)?\s*$/;
 
-function extractSubMaps(body, methods, seedVars = {}, seedVarSubs = {}) {
+function extractSubMaps(body, methods, seedVars = {}, seedVarSubs = {}, file = null) {
   const lines = expandInlineHashes(joinContinuations(body.split('\n')));
   const W = methods[METHOD_WRAPPER];
   const consts = seedVars[CONST_ARGS] || {};
@@ -1261,7 +1278,7 @@ function extractSubMaps(body, methods, seedVars = {}, seedVarSubs = {}) {
       const inner = j === i
         ? splitTopLevelArgs(lines[i].slice(lines[i].indexOf('{') + 1, lines[i].lastIndexOf('}'))).map(a => `  ${a}`).join('\n')
         : lines.slice(i + 1, j).join('\n');
-      s = extractSubMaps(inner, methods, varCols, varSubs) || [];
+      s = extractSubMaps(inner, methods, varCols, varSubs, file) || [];
     } else {
       // A key set in every branch of an if/else is unconditional; anything else is conditional
       const branches = [[]];
@@ -1282,7 +1299,7 @@ function extractSubMaps(body, methods, seedVars = {}, seedVarSubs = {}) {
         hasElse = true;
       }
       const per = picked.filter(b => b.some(l => l.trim()))
-        .map(b => extractSubMaps(b.join('\n'), methods, varCols, varSubs) || []);
+        .map(b => extractSubMaps(b.join('\n'), methods, varCols, varSubs, file) || []);
       const merged = new Map();
       per.flat().forEach(x => mergeSub(merged, x));
       s = [...merged.values()].map(x => ({
@@ -1342,8 +1359,14 @@ function extractSubMaps(body, methods, seedVars = {}, seedVarSubs = {}) {
     let   cols     = rowRefs(subExpr);
 
     if (LITERAL_RE.test(subExpr)) {
-      target.push({ subField, cols: [], expr: subExpr, entryMethod: null, constant: true, conditional });
+      target.push({ subField, cols: [], expr: subExpr, entryMethod: null, constant: true, conditional, fromFile: file });
       continue;
+    }
+    // Columns named in this expression are resolved here; otherwise by the first helper it calls
+    let fromFile = file;
+    if (!rowRefs(subExpr).length && !helperArgCols(subExpr, methods).length) {
+      const callee = [...subExpr.matchAll(/\b(\w+[?!]?)\(/g)].map(c => c[1]).find(c => methods[c]);
+      if (callee) fromFile = fileOf(methods, callee);
     }
 
     // additional_info: additional_info — a hash-valued local defined above
@@ -1360,6 +1383,7 @@ function extractSubMaps(body, methods, seedVars = {}, seedVarSubs = {}) {
       if (wm && (wm[1] === undefined || wrapperVars.has(wm[1])) && W.methods[wm[2]]) {
         if (W.subs[wm[2]]) { pushNested(W.subs[wm[2]]); continue; }
         cols = [...(W.cols[wm[2]] || [])];
+        fromFile = W.file;
       }
     }
 
@@ -1371,9 +1395,10 @@ function extractSubMaps(body, methods, seedVars = {}, seedVarSubs = {}) {
       if (nm && methods[nm[1]]) {
         const callArgs = extractParenBlock(subExpr, subExpr.indexOf('(', nm.index));
         const seed = callArgs ? seedForCall(callArgs, nm[1], varCols, methods) : {};
-        const nestedSubs = extractSubMaps(methods[nm[1]], methods, seed);
+        const nestedSubs = extractSubMaps(methods[nm[1]], methods, seed, {}, fileOf(methods, nm[1]));
         if (nestedSubs && nestedSubs.length) { pushNested(nestedSubs); continue; }
         cols = rowRefs(methods[nm[1]]);
+        fromFile = fileOf(methods, nm[1]);
       }
     }
 
@@ -1399,7 +1424,7 @@ function extractSubMaps(body, methods, seedVars = {}, seedVarSubs = {}) {
 
     const derived = viaVars && !entryMethod && !/^\w+(&?\.\w+[?!]?)*$/.test(subExpr);
     if (cols.length || subExpr === 'nil')
-      target.push({ subField, cols, expr: subExpr, entryMethod, derived, fallback, conditional });
+      target.push({ subField, cols, expr: subExpr, entryMethod, derived, fallback, conditional, fromFile });
   }
 
   // A hash-valued local the method returns (`pricing` / `{ 'en' => details }`) supplies top-level sub-fields
@@ -1418,7 +1443,8 @@ function extractSubMaps(body, methods, seedVars = {}, seedVarSubs = {}) {
     for (const line of lines) {
       const m = line.match(/\w+\[['"][^'"]*['"]\]\s*=\s*([\w!?]+)\s*\(/);
       if (!m || !methods[m[1]]) continue;
-      _followHelperMethod(methods[m[1]], methods).forEach(sub => mergeSub(helperMerge, sub));
+      _followHelperMethod(methods[m[1]], methods)
+        .forEach(sub => mergeSub(helperMerge, { ...sub, fromFile: fileOf(methods, m[1]) }));
     }
     subs.push(...helperMerge.values());
   }
@@ -1435,7 +1461,7 @@ function extractSubMaps(body, methods, seedVars = {}, seedVarSubs = {}) {
       const block = extractParenBlock(body, m.index + m[0].length - 1);
       if (!block) continue;
       const seed = seedForCall(block, name, varCols, methods);
-      (extractSubMaps(methods[name], methods, seed) || []).forEach(n => mergeSub(merged, n));
+      (extractSubMaps(methods[name], methods, seed, {}, fileOf(methods, name)) || []).forEach(n => mergeSub(merged, n));
     }
     subs.push(...merged.values());
   }
@@ -1448,8 +1474,8 @@ function extractSubMaps(body, methods, seedVars = {}, seedVarSubs = {}) {
  * e.g. base_details returns both 'en' and 'fr' keys that both define `name:` —
  * this merges them into one row: name ← [title_EN, title_FR]
  */
-function extractSubMapsDeduped(body, methods, seedVars = {}) {
-  const raw = extractSubMaps(body, methods, seedVars);
+function extractSubMapsDeduped(body, methods, seedVars = {}, file = null) {
+  const raw = extractSubMaps(body, methods, seedVars, {}, file);
   if (!raw) return null;
   const map = new Map();
   raw.forEach(sub => mergeSub(map, sub));
@@ -1600,6 +1626,11 @@ async function fetchParentAnalysis(fullParentClass) {
     );
     const src = atob(data.content.replace(/\n/g, ''));
     const res = analyzeCollector(src, await fetchSharedDeps(src));
+    const tag = entries => Array.isArray(entries) && entries.forEach(e => {
+      e.fromFile = e.fromFile || relPath;
+      (e.subMaps || []).forEach(sub => { sub.files = subFiles(sub).map(f => f ?? relPath); });
+    });
+    tag(res.product); tag(res.offer); tag(res.productMethods);
     return {
       modules: res.modules,
       className: res.className,
@@ -1979,7 +2010,7 @@ function renderEntryRows(entry) {
     const noteCell = note ? `<div class="xform">${note}</div>` : '';
     html += `<tr class="sub-row${last && !entryBody ? ' group-end' : ''}${s.constant ? ' dim' : ''}">
       <td class="sub-field-cell">
-        <span class="sub-fname">${H(s.subField)}</span>
+        <span class="sub-fname">${H(s.subField)}</span>${renderSourceTags(s)}
       </td>
       <td>${renderCols(s.cols)}</td>
       <td>${noteCell}${viewCode}</td>
@@ -1990,6 +2021,16 @@ function renderEntryRows(entry) {
   });
 
   return html;
+}
+
+/** Tags naming the file(s) a sub-field is defined in, when that isn't the script being viewed. */
+function renderSourceTags(sub) {
+  const files = subFiles(sub);
+  if (files.every(f => f === null)) return '';
+  return `<div class="src-tags">${files.map(f => f === null
+    ? `<span class="src-tag local" title="Defined in the script you're viewing">this file</span>`
+    : `<a class="src-tag" href="https://github.com/${REPO}/blob/${REF}/${PATH}/${H(f)}" target="_blank" rel="noopener" title="Defined in ${H(f)}">${H(f)}</a>`
+  ).join('')}</div>`;
 }
 
 function renderCols(cols, emptyNote) {
