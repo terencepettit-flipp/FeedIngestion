@@ -235,6 +235,31 @@
     a.src-tag:hover { background: #fbefa1; }
     .src-tag.local  { background: #f6f8fa; border-color: #d0d7de; color: #57606a; }
 
+    /* ── Record-type tags (sidebar, header, related strip) ────────────────── */
+    .mtag       { font-size: 10px; line-height: 1.5; padding: 0 6px; border-radius: 9px; white-space: nowrap; border: 1px solid; font-family: ui-monospace, monospace; }
+    .mtag.v2    { background: #e0f2fe; color: #0369a1; border-color: #bae6fd; }
+    .mtag.v1    { background: #f1f5f9; color: #64748b; border-color: #cbd5e1; }
+    .mtag.aug   { background: #fdf4ff; color: #7e22ce; border-color: #e9d5ff; }
+    .idx-progress { font-weight: 400; text-transform: none; letter-spacing: 0; color: #8b949e; margin-left: 6px; }
+
+    /* ── Related scripts strip ────────────────────────────────────────────── */
+    .related-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 12px; font-size: 12px; color: #57606a; }
+    .rel-link      { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border: 1px solid #d0d7de; border-radius: 6px;
+                     background: #fff; color: #24292f; text-decoration: none; font-family: ui-monospace, monospace; font-size: 12px; }
+    .rel-link:hover { border-color: #0969da; color: #0969da; }
+    .rel-sec       { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; font-size: 11px; font-weight: 600; color: #57606a; }
+
+    /* ── "Before this script runs" panel ──────────────────────────────────── */
+    .prep-list   { display: flex; flex-direction: column; gap: 8px; }
+    .prep-item   { background: #fff; border: 1px solid #d0d7de; border-radius: 8px; padding: 10px 14px; }
+    .prep-head   { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; }
+    .prep-kind   { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .4px; color: #57606a; min-width: 96px; }
+    .prep-head a { color: #0969da; text-decoration: none; font-family: ui-monospace, monospace; font-size: 12px; }
+    .prep-head a:hover { text-decoration: underline; }
+    .prep-why    { font-size: 11px; color: #8b949e; }
+    .likely-tag  { font-size: 10px; padding: 0 6px; border-radius: 9px; border: 1px dashed #d4a72c; color: #7d4e00; background: #fff8c5; cursor: help; }
+    .prep-desc   { font-size: 12px; color: #57606a; line-height: 1.55; margin-top: 5px; }
+
     tr.sub-row .sub-field-cell::before {
       content: ''; position: absolute;
       left: 21px; top: 0; bottom: -1px;
@@ -317,7 +342,7 @@
 
   <div class="shell">
     <nav class="sidebar" id="sidebar">
-      <div class="sidebar-head">Files</div>
+      <div class="sidebar-head">Files<span class="idx-progress" id="idx-progress"></span></div>
       <div id="file-list"><div class="notice">Loading…</div></div>
     </nav>
     <div class="resize-handle" id="resize-handle"></div>
@@ -358,11 +383,18 @@ function friendlyName(filename) {
 }
 
 // ── Virtual folder definitions ────────────────────────────────────────────
+// `key` is what deep links use; `aliases` keep links made under the old section names working.
 const FOLDERS = [
-  { label: 'Single feeds', path: 'app/lib/collectors/process_chunks' },
-  { label: 'Ecom feeds',   path: 'app/lib/collectors/process_chunks/products' },
-  { label: 'Local feeds',  path: 'app/lib/collectors/process_chunks/local' },
+  { key: 'Ecom',     label: 'Ecom (product + price)', path: 'app/lib/collectors/process_chunks',
+    aliases: ['Single feeds'], desc: 'One record per item carrying both the product and its price' },
+  { key: 'Products', label: 'Products',               path: 'app/lib/collectors/process_chunks/products',
+    aliases: ['Ecom feeds'],   desc: 'Product records only, with no price (paired with an Offers script)' },
+  { key: 'Offers',   label: 'Offers (local)',         path: 'app/lib/collectors/process_chunks/local',
+    aliases: ['Local feeds'],  desc: 'Offer records: price, dates and usually a store' },
+  { key: 'Augments', label: 'Offer augments',         path: 'app/lib/collectors/process_chunks/offer_augments',
+    aliases: [],               desc: 'Extra fields merged onto offers that another feed already published' },
 ];
+const folderByHashKey = k => FOLDERS.findIndex(f => f.key === k || f.aliases.includes(k));
 
 const _folderCache = {};
 
@@ -370,7 +402,7 @@ const _folderCache = {};
 function loadList() {
   const el = document.getElementById('file-list');
   el.innerHTML = FOLDERS.map((f, i) => `
-    <div class="folder-row" data-idx="${i}">
+    <div class="folder-row" data-idx="${i}" title="${H(f.desc)}">
       <span class="folder-chevron">▶</span>
       <span class="ficon">📁</span>
       <span class="fname">${f.label}</span>
@@ -380,6 +412,7 @@ function loadList() {
   el.querySelectorAll('.folder-row').forEach(row =>
     row.addEventListener('click', () => toggleFolder(row))
   );
+  startRepoIndex().catch(() => {});   // failure is shown in the sidebar header
 }
 
 async function toggleFolder(row) {
@@ -415,6 +448,7 @@ async function toggleFolder(row) {
     children.querySelectorAll('.file-item.rb').forEach(r =>
       r.addEventListener('click', () => openFile(r))
     );
+    if (_repoIndexReady) decorateSidebar(_repoIndexReady);
   } catch (e) {
     children.innerHTML = `<div class="notice err" style="padding-left:32px">Error: ${e.message}</div>`;
   }
@@ -427,20 +461,22 @@ async function openFile(row) {
   // Update URL hash for deep linking (replaceState keeps browser history clean)
   const folderIdx = row.dataset.folderIdx;
   if (folderIdx !== undefined && FOLDERS[folderIdx]) {
-    history.replaceState(null, '', '#' + encodeURIComponent(FOLDERS[folderIdx].label) + '/' + encodeURIComponent(row.dataset.name));
+    history.replaceState(null, '', '#' + encodeURIComponent(FOLDERS[folderIdx].key) + '/' + encodeURIComponent(row.dataset.name));
   }
 
   const main = document.getElementById('main');
   main.innerHTML = '<div class="notice">Fetching…</div>';
+  main.dataset.path = row.dataset.path;
 
   try {
     const data = await ghGet(
       `https://api.github.com/repos/${REPO}/contents/${row.dataset.path}?ref=${REF}`
     );
     const src = atob(data.content.replace(/\n/g, ''));
-    const res = await analyzeFeedScript(src);
+    const res = await analyzeFeedScript(src, row.dataset.path);
 
     main.innerHTML = renderAnalysis(res, row.dataset.name, row.dataset.path);
+    fillScriptContext(row.dataset.path);
 
     // Show dim toggle only if this file actually has non-feed (dim) rows
     const dimToggleEl = document.querySelector('.dim-toggle');
@@ -472,9 +508,15 @@ async function openFile(row) {
   }
 }
 
-async function analyzeFeedScript(src) {
+async function analyzeFeedScript(src, filePath = null) {
   await Promise.all([fetchInventoryEntryMap(), fetchPivotDefaults()]);
   const res = analyzeCollector(src, await fetchSharedDeps(src));
+  // Ruby looks a bare superclass name up in the class's own module first:
+  // `class LeonsAppliances < Leons` inside module Local means Local::Leons.
+  const dir = filePath && filePath.startsWith(PATH + '/') ? filePath.slice(PATH.length + 1).split('/').slice(0, -1) : [];
+  if (res.parentClassFull && !res.parentClassFull.includes('::') && dir.length) {
+    res.parentClassFull = [...dir.map(toCamelCase), res.parentClassFull].join('::');
+  }
   res.hasSuperDelegation = res.product?.type === 'super' || res.offer?.type === 'super';
   if (shouldFetchParent(res)) res.inherited = await fetchParentAnalysis(res.parentClassFull);
   return res;
@@ -827,9 +869,12 @@ function analyzeCollector(src, deps = {}) {
   // base_dates is only a field row in per-attribute scripts; elsewhere it stays a hook.
   // V1 scripts (base_product / base_offer / base_mapping) don't use a module's base_* as their own fields.
   const isV1 = !!(methods.base_product || methods.base_offer || methods.base_mapping);
+  // Offer augment scripts: the fields they merge onto offers, and when those fields lapse
+  const AUGMENT_METHODS = new Set(['base_augment_fields', 'base_available_to']);
+  out.augment = !!methods.base_augment_fields;
   const productMethodEntries = Object.entries(methods)
     .filter(([name]) => !(isV1 && origin[name]))
-    .filter(([name]) => PRIMARY_PRODUCT_METHODS.has(name)
+    .filter(([name]) => PRIMARY_PRODUCT_METHODS.has(name) || (out.augment && AUGMENT_METHODS.has(name))
       || (name === 'base_dates' && Object.keys(methods).some(n => PRIMARY_PRODUCT_METHODS.has(n) && !(isV1 && origin[n]))));
   const W = methods[METHOD_WRAPPER];
   const delegateTargets = new Set();
@@ -1198,6 +1243,14 @@ function expandInlineHashes(lines) {
   const out = [];
   for (const line of lines) {
     const m = line.match(/^(\s*)((?:['"][\w-]+['"]\s*=>\s*)?)\{\s*(\w+:\s.*?)\s*\}((?:\.\w+[?!]?)*)\s*,?\s*$/);
+    // key: { a: x, b: y } nested inside a hash → the multi-line form the parser walks
+    const k = !m && line.match(/^(\s*)(\w+:\s*)\{\s*(\w+:\s.*?)\s*\}((?:\.\w+[?!]?)*)(\s*,?)\s*$/);
+    if (k) {
+      out.push(`${k[1]}${k[2]}{`);
+      splitTopLevelArgs(k[3]).forEach(pair => out.push(`${k[1]}  ${pair},`));
+      out.push(`${k[1]}}${k[4]}${k[5]}`);
+      continue;
+    }
     if (!m) { out.push(line); continue; }
     splitTopLevelArgs(m[3]).forEach(pair => out.push(`${m[1]}  ${pair}`));
   }
@@ -1317,15 +1370,20 @@ function extractSubMaps(body, methods, seedVars = {}, seedVarSubs = {}, file = n
   const usedAsPrefix = new Set();
   const blocks = [];
   const mergePrefix = [];
-  let parenDepth = 0;
+  const hashPrefix  = [];   // key: { … } blocks, so their keys read additional_info.availability
+  let parenDepth = 0, braceDepth = 0;
   for (let li = 0; li < lines.length; li++) {
     if (consumed.has(li)) continue;
     const t  = lines[li].trimStart();
     const bare = t.replace(/'[^']*'|"[^"]*"/g, '');
     parenDepth += (bare.match(/\(/g) || []).length - (bare.match(/\)/g) || []).length;
+    braceDepth += (bare.match(/\{/g) || []).length - (bare.match(/\}/g) || []).length;
     while (mergePrefix.length && parenDepth < mergePrefix[mergePrefix.length - 1].depth) mergePrefix.pop();
+    while (hashPrefix.length && braceDepth < hashPrefix[hashPrefix.length - 1].depth) hashPrefix.pop();
     const mp = bare.match(/(?:^|[\s(,])(\w+):\s*\S*\.merge\(\s*$/);
     if (mp) { mergePrefix.push({ key: mp[1], depth: parenDepth }); continue; }
+    const hp = bare.match(/^(\w+):\s*\{\s*$/);
+    if (hp) { hashPrefix.push({ key: hp[1], depth: braceDepth }); continue; }
     const ifm = t.match(/^(if|unless)\s+(.+)$/);
     if (ifm) {
       let v = evalCond(ifm[2], consts);
@@ -1348,7 +1406,7 @@ function extractSubMaps(body, methods, seedVars = {}, seedVarSubs = {}, file = n
     // Secondary pattern: hash[:key] = value   (bracket-style hash mutation)
     const bv = !kv ? t.match(/^(\w+)\[\s*:(\w+)\s*\]\s*=\s+(.+)/) : null;
     if (!kv && !bv) continue;
-    const subField = mergePrefix.map(p => `${p.key}.`).join('') + (kv ? kv[1] : bv[2]);
+    const subField = [...mergePrefix, ...hashPrefix].map(p => `${p.key}.`).join('') + (kv ? kv[1] : bv[2]);
     const subExpr  = simplifyExpr((kv ? kv[2] : bv[3]).trim().replace(/,\s*$/, ''), consts);
     if (subExpr === null) continue;
     const target   = bv && varSubs[bv[1]] ? varSubs[bv[1]] : subs;
@@ -1605,6 +1663,11 @@ function toSnakeCase(str) {
   return str.replace(/([A-Z])/g, (m, l, i) => (i > 0 ? '_' : '') + l.toLowerCase());
 }
 
+/** snake_case → CamelCase (offer_augments → OfferAugments) */
+function toCamelCase(str) {
+  return str.split('_').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join('');
+}
+
 /**
  * Convert a fully-qualified Ruby class name to a path relative to process_chunks/.
  * e.g. Collectors::ProcessChunks::Shared::GoogleFeed → shared/google_feed.rb
@@ -1644,6 +1707,356 @@ async function fetchParentAnalysis(fullParentClass) {
   } catch (_) {
     return null; // parent file not found or not parseable — degrade silently
   }
+}
+
+// ── Repo index ────────────────────────────────────────────────────────────
+// One pass over item-feeds: every script's record type and merchant, plus the
+// chunkers, pivot scripts and pre-processors that prepare a feed before its
+// script runs. Per-file facts are cached in localStorage by blob SHA, so a
+// later visit only fetches the files that changed.
+const INDEX_DIRS     = ['', 'local', 'products', 'offer_augments', 'shared'];
+const CHUNKER_DIRS   = ['app/lib/collectors/chunk_feeds', 'app/lib/collectors/diff_feeds'];
+const PRE_DIR        = 'app/lib/pre_processors';
+const COLLECTORS_DIR = 'app/lib/collectors';
+const COLLECTOR_FRAMEWORK = ['process_chunk', 'chunk_feed', 'diff_feed', 'process_audit'];
+const CHUNKER_ALIASES = { pcx: 'pc_express' };
+const IDX_CACHE      = 'pcidx1:';
+
+const MODEL_INFO = {
+  OffersProduct: { cls: 'v2',  desc: 'V2: product and offer published together as one record' },
+  Product:       { cls: 'v2',  desc: 'V2: product details only, no price' },
+  Offer:         { cls: 'v2',  desc: 'V2: price and dates, linked to a product, usually per store' },
+  Item:          { cls: 'v1',  desc: 'V1: product details and national price in one record' },
+  MetaItem:      { cls: 'v1',  desc: 'V1: product details only' },
+  LocalItemInfo: { cls: 'v1',  desc: 'V1: per-store price and stock' },
+  LocalMetaItem: { cls: 'v1',  desc: 'V1: product details plus per-store price and stock' },
+  OfferAugment:  { cls: 'aug', desc: 'Extra fields merged onto offers another feed already published' },
+};
+const modelTag = model => {
+  const info = MODEL_INFO[model] || { cls: 'v1', desc: model };
+  return `<span class="mtag ${info.cls}" title="${H(info.desc)}">${H(model)}</span>`;
+};
+
+let _repoIndex = null;       // Promise
+let _repoIndexReady = null;  // resolved index, once available
+
+function startRepoIndex() {
+  if (_repoIndex) return _repoIndex;
+  const prog = () => document.getElementById('idx-progress');
+  _repoIndex = buildRepoIndex((done, total) => {
+    const el = prog();
+    if (el) el.textContent = done < total ? `· indexing ${done}/${total}` : '';
+  }).then(idx => {
+    _repoIndexReady = idx;
+    if (prog()) prog().textContent = '';
+    decorateSidebar(idx);
+    return idx;
+  }).catch(e => {
+    _repoIndex = null;
+    if (prog()) prog().textContent = '· index unavailable';
+    throw e;
+  });
+  return _repoIndex;
+}
+
+/**
+ * Comment lines → one paragraph. A short line with no closing punctuation followed by a
+ * capitalised one is a heading ("Custom pre-chunker for JCPenney" / "Pivots the …"), so it
+ * gets a full stop; blank comment lines end a sentence too.
+ */
+function commentText(lines) {
+  let out = '';
+  lines.forEach((raw, i) => {
+    const l = raw.trim();
+    if (!l) { if (out && !/[.:!?]$/.test(out)) out += '.'; return; }
+    const next = (lines[i + 1] || '').trim();
+    const heading = l.length < 60 && !/[.,:;!?]$/.test(l) && /^[A-Z]/.test(next);
+    out += (out ? ' ' : '') + l + (heading ? '.' : '');
+  });
+  return out.replace(/\s+/g, ' ').replace(/\.\.$/, '.').trim();
+}
+
+/** The comment block directly above the first class/module declaration. */
+function leadingComment(src) {
+  const lines = src.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    if (!/^\s*(class|module)\s/.test(lines[i])) continue;
+    const block = [];
+    for (let j = i - 1; j >= 0 && /^\s*#/.test(lines[j]); j--) block.unshift(lines[j].replace(/^\s*#\s?/, ''));
+    const text = commentText(block.filter(l => !/frozen_string_literal|^@/.test(l)));
+    if (text) return text;
+  }
+  return '';
+}
+
+/**
+ * A shell script's header comment: the first comment block after the shebang, skipping
+ * banner lines. A block that runs straight into code is a comment on that code, not a header.
+ */
+function shellComment(src) {
+  const out = [];
+  for (const line of src.split('\n')) {
+    if (/^#!|^set\s/.test(line) || (!out.length && /^\s*$/.test(line))) continue;
+    if (!/^\s*#/.test(line)) return /^\s*$/.test(line) ? commentText(out) : '';
+    const t = line.replace(/^\s*#+\s?/, '');
+    if (/^[#=\-\s]*$/.test(t) || /^Overview$/i.test(t.trim())) { if (out.length > 1) return commentText(out); continue; }
+    out.push(t);
+  }
+  return commentText(out);
+}
+
+function extractFileFacts(path, src) {
+  if (path.endsWith('.sh')) {
+    const desc = shellComment(src);
+    return { desc: /^Usage:/.test(desc) ? '' : desc };   // a usage line says nothing about what it does
+  }
+  const f = {};
+  const cm = src.match(/^\s*class\s+(\w+)(?:\s*<\s*([\w:]+))?/m);
+  if (cm) { f.cls = cm[1]; if (cm[2]) f.parent = cm[2]; }
+  const bm = src.match(/def base_model\s+([A-Z]\w*)\s+end/);
+  if (bm) f.model = bm[1];
+  const mm = src.match(/def merchant_ids\s+\[([^\]]*)\]/);
+  if (mm) f.merchants = mm[1].split(',').map(s => s.trim()).filter(Boolean);
+  const inc = [...src.matchAll(INCLUDE_RE)].map(m => qualifyShared(m[1]));
+  if (inc.length) f.includes = inc;
+  const pm = src.match(/def self\.pre_processor_class\s+([\w:]+)/);
+  if (pm) f.pre = pm[1];
+  const sh = [...new Set(src.match(/scripts\/[\w.\/-]+\.sh/g) || [])];
+  if (sh.length) f.scripts = sh;
+  const refs = [...new Set([...src.matchAll(/\bCollectors::(\w+)/g)].map(m => m[1]))]
+    .filter(n => !['ProcessChunks', 'ChunkFeeds', 'DiffFeeds'].includes(n));
+  if (refs.length) f.refs = refs;
+  const desc = leadingComment(src);
+  if (desc) f.desc = desc;
+  return f;
+}
+
+async function buildRepoIndex(onProgress) {
+  const tree  = await ghGet(`https://api.github.com/repos/${REPO}/git/trees/${REF}?recursive=1`);
+  const blobs = tree.tree.filter(t => t.type === 'blob');
+  const inDir = (p, dir) => p.startsWith(dir + '/') && !p.slice(dir.length + 1).includes('/');
+  const wanted = blobs.filter(b =>
+    (b.path.endsWith('.rb') && (
+      INDEX_DIRS.some(d => inDir(b.path, d ? `${PATH}/${d}` : PATH)) ||
+      CHUNKER_DIRS.some(d => inDir(b.path, d)) ||
+      inDir(b.path, PRE_DIR) || inDir(b.path, COLLECTORS_DIR))) ||
+    (inDir(b.path, 'scripts') && b.path.endsWith('.sh')));
+
+  const facts = {};
+  const queue = [...wanted];
+  let done = 0;
+  const worker = async () => {
+    while (queue.length) {
+      const b = queue.shift();
+      const key = IDX_CACHE + b.sha;
+      let f = null;
+      try { f = JSON.parse(localStorage.getItem(key)); } catch (_) {}
+      if (!f) {
+        try {
+          const d = await ghGet(`https://api.github.com/repos/${REPO}/git/blobs/${b.sha}`);
+          const bytes = Uint8Array.from(atob(d.content.replace(/\n/g, '')), c => c.charCodeAt(0));
+          f = extractFileFacts(b.path, new TextDecoder().decode(bytes));   // UTF-8, so "—" survives
+          try { localStorage.setItem(key, JSON.stringify(f)); } catch (_) {}
+        } catch (_) { f = {}; }
+      }
+      facts[b.path] = f;
+      onProgress?.(++done, wanted.length);
+    }
+  };
+  await Promise.all(Array.from({ length: 8 }, worker));
+  return assembleIndex(facts, new Set(blobs.map(b => b.path)));
+}
+
+const scriptStem = name => name.replace(/\.rb$/, '').replace(/_(ecom|product|local_feed)$/, '');
+
+function assembleIndex(facts, paths) {
+  const byRel = {};
+  for (const p of Object.keys(facts)) if (p.startsWith(PATH + '/')) byRel[p.slice(PATH.length + 1)] = facts[p];
+  const dirOf = rel => rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '';
+
+  // A bare superclass name resolves in the class's own module first (Local::Leons before Leons)
+  const parentRel = (name, dir) => {
+    if (!name) return null;
+    if (name.includes('::')) return resolveParentPath(name);
+    const snake = toSnakeCase(name) + '.rb';
+    return dir && byRel[`${dir}/${snake}`] ? `${dir}/${snake}` : snake;
+  };
+  // Ruby's order: the class itself, then its included modules, then its superclass
+  const lookup = (rel, field, seen = new Set()) => {
+    const f = byRel[rel];
+    if (!f || seen.has(rel)) return undefined;
+    seen.add(rel);
+    if (f[field] !== undefined) return f[field];
+    for (const inc of f.includes || []) {
+      const v = lookup(resolveParentPath(inc), field, seen);
+      if (v !== undefined) return v;
+    }
+    return lookup(parentRel(f.parent, dirOf(rel)), field, seen);
+  };
+  const includeRefs = rel => (byRel[rel].includes || [])
+    .flatMap(inc => byRel[resolveParentPath(inc)]?.refs || []);
+
+  const scripts = [];
+  FOLDERS.forEach((folder, folderIdx) => {
+    const dir = folder.path === PATH ? '' : folder.path.slice(PATH.length + 1);
+    for (const rel of Object.keys(byRel).sort()) {
+      if (dirOf(rel) !== dir) continue;
+      const name = rel.split('/').pop();
+      const parent = parentRel(byRel[rel].parent, dir);
+      scripts.push({
+        path: `${PATH}/${rel}`, rel, name, folderIdx, stem: scriptStem(name),
+        // LeonsAppliances < Leons shares Leons' chunker
+        parentStem: parent && byRel[parent] && dirOf(parent) === dir ? scriptStem(parent.split('/').pop()) : null,
+        model:     lookup(rel, 'model') || 'Item',   // ProcessChunk's default
+        merchants: lookup(rel, 'merchants') || [],
+        pre:       lookup(rel, 'pre') || null,
+        refs:      [...new Set([...(byRel[rel].refs || []), ...includeRefs(rel)])],
+      });
+    }
+  });
+
+  const chunkers = [];
+  for (const dir of CHUNKER_DIRS) {
+    for (const p of Object.keys(facts).sort()) {
+      if (!p.startsWith(dir + '/') || !p.endsWith('_chunker.rb')) continue;
+      let stem = p.split('/').pop().replace(/_chunker\.rb$/, '');
+      if (stem === 'google_xml') continue;   // a generic format, not a merchant
+      let role = null;
+      const rm = stem.match(/_(local|products|dvm|xml)$/);
+      if (rm) {
+        stem = stem.slice(0, -rm[0].length);
+        role = rm[1] === 'local' ? 'Offers' : rm[1] === 'products' ? 'Products' : null;
+      }
+      chunkers.push({ path: p, stem: CHUNKER_ALIASES[stem] || stem, role,
+                      diff: dir.endsWith('diff_feeds'), ...facts[p] });
+    }
+  }
+
+  const preProcessors = {};
+  for (const p of Object.keys(facts)) {
+    if (p.startsWith(PRE_DIR + '/')) preProcessors[facts[p].cls || toCamelCase(p.split('/').pop().replace(/\.rb$/, ''))] = { path: p, ...facts[p] };
+  }
+
+  const collectorModules = {};
+  for (const p of Object.keys(facts)) {
+    if (!p.startsWith(COLLECTORS_DIR + '/') || p.slice(COLLECTORS_DIR.length + 1).includes('/')) continue;
+    const base = p.split('/').pop().replace(/\.rb$/, '');
+    if (!COLLECTOR_FRAMEWORK.includes(base)) collectorModules[toCamelCase(base)] = { path: p, ...facts[p] };
+  }
+
+  const shells = {};
+  for (const p of Object.keys(facts)) if (p.startsWith('scripts/')) shells[p] = facts[p];
+
+  return {
+    scripts, chunkers, preProcessors, collectorModules, shells, paths,
+    byPath: Object.fromEntries(scripts.map(s => [s.path, s])),
+  };
+}
+
+/** Same merchant ID anywhere in the four sections; falls back to the file-name stem. */
+function relatedScripts(idx, script) {
+  const ms = new Set(script.merchants);
+  return idx.scripts.filter(s => s !== script &&
+    (ms.size ? s.merchants.some(m => ms.has(m)) : s.stem === script.stem));
+}
+
+/**
+ * Code that runs before this script sees a row. Chunkers are matched by name: the
+ * feed's chunk_config_name decides which one actually runs, and that lives in the
+ * database, not the repo. The pre-processor comes from the script itself and pivot
+ * scripts from the chunker's own code, so those two are exact.
+ */
+function prepFor(idx, script) {
+  const key = FOLDERS[script.folderIdx].key;
+  let named = idx.chunkers.filter(c => c.stem === script.stem);
+  if (!named.length && script.parentStem) named = idx.chunkers.filter(c => c.stem === script.parentStem);
+  const forSection = named.filter(c => c.role === key);
+  const chunkers = forSection.length ? forSection : named.filter(c => !c.role);
+  const pre = script.pre ? idx.preProcessors[script.pre.split('::').pop()] || null : null;
+  const shells = [...new Set(chunkers.flatMap(c => c.scripts || []))]
+    .filter(p => idx.paths.has(p))
+    .map(p => ({ path: p, desc: idx.shells[p]?.desc || '', from: chunkers.find(c => (c.scripts || []).includes(p)) }));
+  const refNames = new Set([...script.refs, ...chunkers.flatMap(c => c.refs || []), ...(pre?.refs || [])]);
+  const modules = [...refNames].map(n => idx.collectorModules[n]).filter(Boolean);
+  return { chunkers, pre, shells, modules };
+}
+
+function decorateSidebar(idx) {
+  document.querySelectorAll('.file-item.rb[data-folder-idx]').forEach(row => {
+    const s = idx.byPath[row.dataset.path];
+    if (!s || row.querySelector('.mtag')) return;
+    const size = row.querySelector('.fsize');
+    if (size) { row.title = `${row.dataset.name} · ${size.textContent}`; size.remove(); }
+    row.insertAdjacentHTML('beforeend', modelTag(s.model));
+  });
+}
+
+const ghBlob = path => `https://github.com/${REPO}/blob/${REF}/${path}`;
+const shortDesc = (text, max = 320) => {
+  if (!text) return '';
+  if (text.length <= max) return text;
+  const cut = text.slice(0, max);
+  const stop = cut.lastIndexOf('. ');
+  return (stop > 80 ? cut.slice(0, stop + 1) : cut.replace(/\s+\S*$/, '') + '…');
+};
+
+function renderRelatedStrip(idx, script) {
+  const rel = relatedScripts(idx, script);
+  if (!rel.length) return '';
+  const who = script.merchants.length ? `merchant #${script.merchants.join(', ')}` : 'this merchant';
+  return `<div class="related-strip"><span>Other scripts for ${H(who)}:</span>${rel.map(s => {
+    const f = FOLDERS[s.folderIdx];
+    return `<a class="rel-link" href="#${encodeURIComponent(f.key)}/${encodeURIComponent(s.name)}" title="${H(f.label)}: ${H(s.rel)}">
+      <span class="rel-sec">${H(f.label)}</span>${H(s.name)}${modelTag(s.model)}</a>`;
+  }).join('')}</div>`;
+}
+
+function renderPrepSection(idx, script) {
+  const { chunkers, pre, shells, modules } = prepFor(idx, script);
+  const item = (kind, path, why, desc, likely = false) => `<div class="prep-item">
+    <div class="prep-head"><span class="prep-kind">${H(kind)}</span>
+      <a href="${ghBlob(path)}" target="_blank" rel="noopener">${H(path.replace(/^app\/lib\//, ''))}</a>
+      ${likely ? `<span class="likely-tag" title="Matched by file name. The chunker that actually runs is set per feed (chunk_config_name in the data feed's configuration), which isn't in the repo.">likely</span>` : ''}
+      ${why ? `<span class="prep-why">${H(why)}</span>` : ''}</div>
+    ${desc ? `<div class="prep-desc">${H(shortDesc(desc))}</div>` : ''}</div>`;
+
+  let body = '';
+  for (const c of chunkers) {
+    body += item(c.diff ? 'Diff chunker' : 'Chunker', c.path,
+      c.diff ? 'compares the file with the previous one so only changed rows are sent (removed rows expire if the feed is set to expire_removed_rows)'
+             : 'reshapes the downloaded file before it is split into chunks',
+      c.desc, true);
+  }
+  for (const s of shells) body += item('Pivot script', s.path, `called by ${s.from.path.split('/').pop()}`, s.desc);
+  if (pre) body += item('Pre-processor', pre.path, 'set by this script’s pre_processor_class; runs before each chunk', pre.desc);
+  for (const m of modules) body += item('Settings', m.path, 'referenced by this script or its chunker', m.desc);
+
+  return `<div class="section">
+    <div class="sec-hdr">🛠️  Before this script runs <span class="sec-desc">Code that prepares the feed file before these mappings are applied</span></div>
+    ${body ? `<div class="prep-list">${body}</div>`
+           : `<div class="sec-note">No merchant-specific chunker, pivot script or pre-processor found. The feed is most likely split by a generic chunker and reaches this script unchanged.</div>`}
+  </div>`;
+}
+
+/** Fill the header's related-scripts strip and the prep panel once the repo index is ready. */
+async function fillScriptContext(filePath) {
+  let idx;
+  try { idx = await startRepoIndex(); } catch (_) { return; }
+  const main = document.getElementById('main');
+  if (main.dataset.path !== filePath) return;   // the user has opened something else meanwhile
+  const script = idx.byPath[filePath];
+  if (!script) return;
+  const model = document.getElementById('model-badge');
+  if (model) {
+    const info = MODEL_INFO[script.model];
+    model.className = `badge ${info?.cls === 'v2' ? 'b-v2' : info?.cls === 'aug' ? 'b-api' : 'b-v1'}`;
+    model.title = info?.desc || '';
+    model.textContent = info?.cls === 'aug' ? script.model : `${info?.cls === 'v2' ? 'V2' : 'V1'} · ${script.model}`;
+  }
+  const relSlot = document.getElementById('related-slot');
+  if (relSlot) relSlot.innerHTML = renderRelatedStrip(idx, script);
+  const prepSlot = document.getElementById('prep-slot');
+  if (prepSlot) prepSlot.innerHTML = renderPrepSection(idx, script);
 }
 
 // ── Renderer ──────────────────────────────────────────────────────────────
@@ -1777,16 +2190,23 @@ function renderAnalysis(res, filename, filepath) {
   if (res.wrapper) html += sharedLink(res.wrapper.file, `🧩 reads rows via ${res.wrapper.className}`, `Columns are read through ${res.wrapper.file}`);
   if (res.expandsViaApi)       html += `<span class="badge b-api" title="expand_item calls enrich_* to pull data from an API">⚡ API enrichment</span>`;
   if (res.expandsPerStore)     html += `<span class="badge b-parent" title="expand_item copies each offer once per store">🏬 Store fan-out</span>`;
-  html += isV2
-    ? `<span class="badge b-v2">V2 model</span>`
-    : `<span class="badge b-v1">V1 model</span>`;
+  // Replaced by fillScriptContext with the type resolved through includes and superclasses
+  const knownModel = MODEL_INFO[res.baseModel] ? res.baseModel : MODEL_INFO[res.inherited?.baseModel] ? res.inherited.baseModel : null;
+  if (knownModel) {
+    const info = MODEL_INFO[knownModel];
+    html += `<span class="badge ${info.cls === 'v2' ? 'b-v2' : info.cls === 'aug' ? 'b-api' : 'b-v1'}" id="model-badge" title="${H(info.desc)}">${info.cls === 'aug' ? H(knownModel) : `${info.cls === 'v2' ? 'V2' : 'V1'} · ${H(knownModel)}`}</span>`;
+  } else {
+    html += isV2
+      ? `<span class="badge b-v2" id="model-badge">V2 model</span>`
+      : `<span class="badge b-v1" id="model-badge">V1 model</span>`;
+  }
   if (res.dvmTags) {
     res.dvmTags.forEach(t => {
       const cls = t.conditional ? 'b-dvm-cond' : 'b-dvm';
       html += `<span class="badge ${cls}" title="${t.conditional ? 'Conditionally assigned' : 'Always assigned'}">🏷️ ${H(t.value)}</span>`;
     });
   }
-  html += `</div></div>`;
+  html += `</div><div id="related-slot"></div></div><div id="prep-slot"></div>`;
 
   // Pattern 1 — explicit builders
   if (res.product) html += renderSection('📦  Product Fields', res.product);
@@ -1794,7 +2214,7 @@ function renderAnalysis(res, filename, filepath) {
 
   // Pattern 4 — Product/Local-folder style (base_metadata, base_details, etc.)
   if (res.productMethods) {
-    html += renderProductMethodsSection(res.productMethods, res.mapping, res.baseModel);
+    html += renderProductMethodsSection(res.productMethods, res.mapping, res.baseModel || (res.augment ? 'OfferAugment' : undefined));
   } else {
     // Pattern 2 — declarative mapping + hooks (standard files)
     if (res.mapping && !res.mappingCallsSuper) html += renderMappingSection(res.mapping);
@@ -1847,11 +2267,12 @@ function renderMappingSection(mappings) {
  * Combines base_mapping direct entries (top) with base_* method entries (below).
  */
 function renderProductMethodsSection(productMethods, baseMapping, baseModel) {
-  const ICONS   = { Product: '📦', Offer: '🏷️', MetaItem: '📋', OffersProduct: '🏷️' };
-  const LABELS  = { Product: 'Product Fields', Offer: 'Offer Fields', MetaItem: 'Fields', OffersProduct: 'Offer Fields' };
+  const ICONS   = { Product: '📦', Offer: '🏷️', MetaItem: '📋', OffersProduct: '🏷️', OfferAugment: '➕' };
+  const LABELS  = { Product: 'Product Fields', Offer: 'Offer Fields', MetaItem: 'Fields', OffersProduct: 'Offer Fields', OfferAugment: 'Augment Fields' };
   const icon    = ICONS[baseModel]  || '📋';
   const label   = LABELS[baseModel] || 'Fields';
-  const DESCS = { Product: 'How each product attribute is built from the feed', Offer: 'How each offer attribute is built from the feed', MetaItem: 'How each field is built from the feed', OffersProduct: 'How each offer attribute is built from the feed' };
+  const DESCS = { Product: 'How each product attribute is built from the feed', Offer: 'How each offer attribute is built from the feed', MetaItem: 'How each field is built from the feed', OffersProduct: 'How each offer attribute is built from the feed',
+                  OfferAugment: 'Fields merged onto offers already published by another feed, matched on item_id (and store_code when mapped)' };
   let html = `<div class="section">
     <div class="sec-hdr">${icon}  ${label} <span class="sec-desc">${DESCS[baseModel] || 'How each field is built from the feed'}</span></div>
     <table class="mtable">
@@ -2337,10 +2758,12 @@ function applyDeepLink() {
     return;
   }
 
-  // Feed Ingestion deep link
-  const folderLabel = prefix;
-  const folderIdx   = FOLDERS.findIndex(f => f.label === folderLabel);
+  // Feed Ingestion deep link (section key, or a section's old name)
+  const folderIdx = folderByHashKey(prefix);
   if (folderIdx === -1) return;
+  if (_activeTab !== 'ingestion') {
+    document.querySelector('.tab-btn[data-tab="ingestion"]').click();
+  }
 
   let folderAttempts = 0;
   const waitForFolder = () => {
@@ -2361,6 +2784,10 @@ function applyDeepLink() {
   };
   waitForFolder();
 }
+
+// Links inside the page (e.g. the related-scripts strip) change the hash; openFile
+// itself uses replaceState, which doesn't fire this, so there's no loop.
+window.addEventListener('hashchange', applyDeepLink);
 
 // ── AMP Production ────────────────────────────────────────────────────────
 
